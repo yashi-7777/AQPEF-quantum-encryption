@@ -185,7 +185,22 @@ class AQPEFEncryptionEngine:
 
     def decrypt(self, encrypted: np.ndarray, metadata: dict,
                 qaoa_gamma: float, qaoa_beta: float, mode: str) -> np.ndarray:
-        """Reverse the encryption pipeline."""
+        """
+        Reverse the encryption pipeline.
+
+        FIX ⑤ — DRBG ordering for reproducible decryption:
+          Decryption MUST reproduce the EXACT same keystream as encryption.
+          The state machine is fully determined by (qaoa_gamma, qaoa_beta, mode);
+          see VQCKeyGenerator.generate_keystream() for the complete specification.
+
+          Permutation is reproduced by re-seeding np.default_rng(42) and
+          replaying the SAME shuffle calls in the SAME order as encryption.
+          XOR is self-inverse, so decryption XOR == encryption XOR.
+
+        DRBG call order (must match encrypt()):
+          grayscale : one call → generate_keystream(total_pixels, γ, β, mode)
+          RGB       : three calls with γ+0·0.3, γ+1·0.3, γ+2·0.3
+        """
         is_rgb = len(encrypted.shape) == 3
 
         if is_rgb:
@@ -194,10 +209,11 @@ class AQPEFEncryptionEngine:
             H, W = encrypted.shape
         total_pixels = H * W
 
-        keystream = self.vqc.generate_keystream(total_pixels, qaoa_gamma, qaoa_beta, mode)
-        pixel_frac = {'HIGH': 1.0, 'MEDIUM': 0.60, 'LOW': 0.50}[mode]
-        perm_cycles = {'HIGH': 3, 'MEDIUM': 1, 'LOW': 0}[mode]
+        # --- Reproduce DRBG state (same call order as encrypt) ---
+        pixel_frac  = {'HIGH': 1.0,  'MEDIUM': 0.60, 'LOW': 0.50}[mode]
+        perm_cycles = {'HIGH': 3,    'MEDIUM': 1,    'LOW': 0   }[mode]
 
+        # Reproduce permutation mask (identical seed → identical sequence)
         rng = np.random.default_rng(42)
         perm_indices = np.arange(total_pixels)
         for _ in range(perm_cycles):
@@ -208,22 +224,32 @@ class AQPEFEncryptionEngine:
         encrypt_indices = rng.choice(total_pixels, n_encrypt, replace=False)
         encrypt_mask[encrypt_indices] = True
 
-        flat_enc = encrypted.flatten() if not is_rgb else encrypted.reshape(-1, 3)
-
-        # Reverse permutation
         reverse_perm = np.argsort(perm_indices)
 
-        # XOR decrypt (XOR is its own inverse)
-        if not is_rgb:
+        if is_rgb:
+            flat_enc = encrypted.reshape(-1, 3)
+            flat_dec = flat_enc.copy()
+            # Reproduce the THREE channel keystream calls from encrypt()
+            for c in range(3):
+                ks = self.vqc.generate_keystream(
+                    total_pixels, qaoa_gamma + c * 0.3, qaoa_beta, mode)
+                flat_dec[encrypt_mask, c] = (
+                    flat_enc[encrypt_mask, c].astype(np.int32) ^
+                    ks[encrypt_mask].astype(np.int32)
+                ).astype(np.uint8)
+            # Reverse permutation
+            decrypted_padded = flat_dec[reverse_perm].reshape(H, W, 3)
+        else:
+            # Single keystream call (matches encrypt single-channel path)
+            keystream = self.vqc.generate_keystream(
+                total_pixels, qaoa_gamma, qaoa_beta, mode)
+            flat_enc = encrypted.flatten()
             flat_dec = flat_enc.copy()
             flat_dec[encrypt_mask] = (
                 flat_enc[encrypt_mask].astype(np.int32) ^
                 keystream[encrypt_mask].astype(np.int32)
             ).astype(np.uint8)
             decrypted_padded = flat_dec[reverse_perm].reshape(H, W)
-        else:
-            flat_dec = flat_enc.copy()
-            decrypted_padded = flat_dec[reverse_perm].reshape(H, W, 3)
 
         # Remove quantum padding
         return self.padding.remove_padding(decrypted_padded, metadata)
