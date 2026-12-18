@@ -85,10 +85,6 @@ paper/
 
 If you use AQPEF in your research, please cite:
 
-```
-Anonymous Authors (2026). AQPEF: Adaptive Quantum Padding Encryption Framework
-with Image-Content-Aware Security Optimization. Under review.
-```
 
 ---
 
